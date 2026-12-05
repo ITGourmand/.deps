@@ -38,12 +38,20 @@
         {
           inherit default;
           graphics = default.overrideAttrs (previous: {
+            nativeBuildInputs =
+              previous.nativeBuildInputs ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.wayland-scanner ];
             buildInputs =
               (previous.buildInputs or [ ])
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 pkgs.libGL
                 (pkgs.libx11 or pkgs.xorg.libX11)
                 (pkgs.libxcb or pkgs.xorg.libxcb)
+                (pkgs.libxext or pkgs.xorg.libXext)
+                (pkgs.libxrandr or pkgs.xorg.libXrandr)
+                (pkgs.libxinerama or pkgs.xorg.libXinerama)
+                (pkgs.libxcursor or pkgs.xorg.libXcursor)
+                (pkgs.libxi or pkgs.xorg.libXi)
+                pkgs.libxkbcommon
                 pkgs.wayland
               ];
           });

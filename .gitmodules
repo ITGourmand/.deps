@@ -11,3 +11,6 @@
 	path = MIMALLOC/mimalloc
 	url = https://github.com/microsoft/mimalloc.git
 	branch = main3
+[submodule "GLFW/glfw"]
+	path = GLFW/glfw
+	url = https://github.com/glfw/glfw
