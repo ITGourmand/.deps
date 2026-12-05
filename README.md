@@ -6,7 +6,7 @@ into each project as `include/<NAME>`.
 ```
 .deps/
 ├── deps.sh                 the engine
-├── flake.nix               build shells: default, graphics (+ OpenGL, X11, Wayland), windows (MinGW, from Linux)
+├── flake.nix               build shells: default, graphics (+ OpenGL, X11, XCB, Wayland), windows (MinGW, Linux)
 ├── .github/                Dependabot on the submodules, build of the dependencies a pull request changes
 └── <NAME>/
     ├── recipe.sh           what to fetch and how to build it
@@ -70,7 +70,7 @@ repository=https://github.com/abseil/abseil-cpp.git
 branch=                         # empty: the repository's default branch
 revision=                       # a tag or a commit, to force a version instead of following the branch
 submodules=false
-environment=default             # shell of flake.nix for linux and macos (graphics: + OpenGL, X11, Wayland)
+environment=default             # shell of flake.nix for linux and macos (graphics: + OpenGL, X11, XCB, Wayland)
 build_system=cmake              # cmake, autotools or custom (build_custom function)
 platforms=(linux windows macos)
 cmake_options=(-DBUILD_SHARED_LIBS=OFF -DABSL_BUILD_TESTING=OFF)

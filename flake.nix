@@ -43,6 +43,7 @@
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 pkgs.libGL
                 (pkgs.libx11 or pkgs.xorg.libX11)
+                (pkgs.libxcb or pkgs.xorg.libxcb)
                 pkgs.wayland
               ];
           });

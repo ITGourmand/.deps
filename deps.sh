@@ -301,7 +301,7 @@ run_inside() {
     shift 2
     local variables=(env DEPS_RESULTS="$DEPS_RESULTS" DEPS_VERBOSE="$verbose" JOBS="$jobs")
     if uses_nix; then
-        nix develop "$(shell_reference "$name" "$shell")" --command "${variables[@]}" "$deps_script" "$@"
+        nix develop --option warn-dirty false "$(shell_reference "$name" "$shell")" --command "${variables[@]}" "$deps_script" "$@"
     else
         "${variables[@]}" "$deps_script" "$@"
     fi
@@ -431,7 +431,7 @@ build_platform() {
 
 failure_excerpt() {
     local first
-    first=$(grep -n -m1 -E '^FAILED: |: (fatal )?error: |^CMake Error|configure: error:|\*\*\* |undefined reference' "$1" | cut -d: -f1)
+    first=$(grep -n -m1 -E '^FAILED: |: (fatal )?error: |^CMake Error|configure: error:|\*\*\* |undefined reference' "$1" | cut -d: -f1) || true
     if [ -n "$first" ]; then
         sed -n "$((first > 3 ? first - 3 : 1)),$((first + 22))p" "$1"
     else
@@ -461,7 +461,7 @@ build_inside() {
     fi
     set -e
     if [ "$status" != 0 ]; then
-        [ "$verbose" = 1 ] || failure_excerpt "$log" | sed 's/^/    /' >&2
+        if [ "$verbose" != 1 ]; then failure_excerpt "$log" | sed 's/^/    /' >&2; fi
         record "$platform" failed "$log"
         return 1
     fi
@@ -473,42 +473,47 @@ build_inside() {
 
 run_dependency() {
     local mode=$1 name=$2
-    (
-        load_recipe "$name"
-        local sources_mode="" status=0 platform reason shell
-        if [ "$mode" = update ]; then
-            sources_mode=update
-        elif is_submodule "$name/$source_directory"; then
-            sources_mode=pin
+    load_recipe "$name"
+    local sources_mode="" status platform reason shell
+    if [ "$mode" = update ]; then
+        sources_mode=update
+    elif is_submodule "$name/$source_directory"; then
+        sources_mode=pin
+    fi
+    if [ -n "$sources_mode" ]; then
+        set +e
+        (set -Eeuo pipefail; update_sources "$sources_mode")
+        status=$?
+        set -e
+        if [ "$status" != 0 ]; then
+            record sources failed
+            return 1
         fi
-        if [ -n "$sources_mode" ]; then
-            (update_sources "$sources_mode") || status=$?
-            if [ "$status" != 0 ]; then
-                record sources failed
-                exit 1
-            fi
+    fi
+    if [ ! -d "$source_path" ]; then
+        if deps_is_repository; then
+            record sources failed "missing, no submodule: deps.sh init"
+        else
+            record sources failed "missing: deps.sh update $name"
         fi
-        if [ ! -d "$source_path" ]; then
-            if deps_is_repository; then
-                record sources failed "missing, no submodule: deps.sh init"
+        return 1
+    fi
+    for platform in "${platforms[@]}"; do
+        reason=$(host_reason "$platform")
+        if [ -n "$reason" ]; then
+            record "$platform" skipped "$reason"
+            continue
+        fi
+        shell=$(platform_shell "$platform")
+        run_inside "$name" "$shell" __build "$platform" "$name" || true
+        if ! awk -F'|' -v name="$name" -v platform="$platform" '$1 == name && $2 == platform { found = 1 } END { exit !found }' "$DEPS_RESULTS"; then
+            if uses_nix; then
+                record "$platform" failed "the shell $(shell_reference "$name" "$shell") stopped before building (see above)"
             else
-                record sources failed "missing: deps.sh update $name"
+                record "$platform" failed "stopped before building (see above)"
             fi
-            exit 1
         fi
-        for platform in "${platforms[@]}"; do
-            reason=$(host_reason "$platform")
-            if [ -n "$reason" ]; then
-                record "$platform" skipped "$reason"
-                continue
-            fi
-            shell=$(platform_shell "$platform")
-            run_inside "$name" "$shell" __build "$platform" "$name" || true
-            if ! awk -F'|' -v name="$name" -v platform="$platform" '$1 == name && $2 == platform { found = 1 } END { exit !found }' "$DEPS_RESULTS"; then
-                record "$platform" failed "the shell $(shell_reference "$name" "$shell") did not start (see above)"
-            fi
-        done
-    )
+    done
 }
 
 # ─── Projects ────────────────────────────────────────────────────────────────
@@ -574,13 +579,18 @@ dependency_built() {
 }
 
 commit_pins() {
-    local name relative old_commit new_commit paths=() changes=() kept=()
+    local name relative old_commit new_commit paths=() changes=() kept=() unpinned=() kept_new_names=()
     for name in "$@"; do
         relative=$( (load_recipe "$name" && echo "$dependency_name/$source_directory") )
         is_submodule "$relative" || continue
         ! git -C "$deps_root" diff --quiet --ignore-submodules=dirty HEAD -- "$relative" 2> /dev/null || continue
         if ! dependency_built "$name"; then
-            kept+=("$name")
+            if git -C "$deps_root" cat-file -e "HEAD:$relative" 2> /dev/null; then
+                kept+=("$name")
+            else
+                unpinned+=("$name")
+                kept_new_names+=("$(submodule_name "$relative")")
+            fi
             continue
         fi
         old_commit=$(git -C "$deps_root" ls-tree HEAD -- "$relative" 2> /dev/null | awk '{ print substr($3, 1, 7) }')
@@ -591,8 +601,17 @@ commit_pins() {
     done
     local result=0
     if [ ${#paths[@]} -gt 0 ]; then
-        git -C "$deps_root" diff --quiet HEAD -- .gitmodules 2> /dev/null || paths+=(.gitmodules)
-        local summary
+        local full_gitmodules="" summary
+        if ! git -C "$deps_root" diff --quiet HEAD -- .gitmodules 2> /dev/null; then
+            if [ ${#kept_new_names[@]} -gt 0 ]; then
+                full_gitmodules=$(mktemp)
+                cp "$deps_root/.gitmodules" "$full_gitmodules"
+                for name in "${kept_new_names[@]}"; do
+                    git -C "$deps_root" config -f .gitmodules --remove-section "submodule.$name" 2> /dev/null || true
+                done
+            fi
+            if [ -s "$deps_root/.gitmodules" ] || git -C "$deps_root" cat-file -e HEAD:.gitmodules 2> /dev/null; then paths+=(.gitmodules); fi
+        fi
         summary=$(printf '%s, ' "${changes[@]}")
         summary=${summary%, }
         if git -C "$deps_root" commit --quiet -m "deps: $summary" -- "${paths[@]}"; then
@@ -602,11 +621,20 @@ commit_pins() {
             echo "❌ could not commit the pins; still to commit: ${paths[*]}" >&2
             result=1
         fi
+        if [ -n "$full_gitmodules" ]; then
+            cp "$full_gitmodules" "$deps_root/.gitmodules"
+            rm -f "$full_gitmodules"
+        fi
     fi
     if [ ${#kept[@]} -gt 0 ]; then
         echo
         echo "Pins kept, the new version does not build: ${kept[*]}"
         echo "  its sources stay there to fix the recipe; \"deps.sh build ${kept[*]}\" goes back to the pins"
+    fi
+    if [ ${#unpinned[@]} -gt 0 ]; then
+        echo
+        echo "Not pinned yet, does not build: ${unpinned[*]}"
+        echo "  fix the recipe, then \"deps.sh update ${unpinned[*]}\" pins it"
     fi
     return "$result"
 }
@@ -624,7 +652,9 @@ command_build() {
     trap 'rm -f "$DEPS_RESULTS"' EXIT
     for name in "${names[@]}"; do
         echo
-        run_dependency "$mode" "$name" || true
+        set +e
+        (set -Eeuo pipefail; run_dependency "$mode" "$name")
+        set -e
     done
     local status=0
     summarize "${names[@]}" || status=$?

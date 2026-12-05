@@ -1,0 +1,13 @@
+[submodule "ABSEIL/abseil-cpp"]
+	path = ABSEIL/abseil-cpp
+	url = https://github.com/abseil/abseil-cpp.git
+[submodule "BGFX/bgfx.cmake"]
+	path = BGFX/bgfx.cmake
+	url = https://github.com/bkaradzic/bgfx.cmake.git
+[submodule "JEMALLOC/jemalloc"]
+	path = JEMALLOC/jemalloc
+	url = https://github.com/jemalloc/jemalloc.git
+[submodule "MIMALLOC/mimalloc"]
+	path = MIMALLOC/mimalloc
+	url = https://github.com/microsoft/mimalloc.git
+	branch = main3
