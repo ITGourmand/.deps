@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# deps.sh : récupère, construit et installe les dépendances C++ partagées, et les relie aux projets.
+# deps.sh: fetches, builds and installs the shared C++ dependencies, and links them into projects.
 #
-#   deps.sh [update] [NOM...]       sources à jour (fast-forward), puis construction et installation (tout par défaut)
-#   deps.sh build [NOM...]          construction et installation, sans toucher aux sources
-#   deps.sh init                    .deps devient un dépôt git, les sources des sous-modules épinglés (clones gardés)
-#   deps.sh add NOM URL [BRANCHE]   nouvelle dépendance : clone, détection du build, NOM/recipe.sh à relire
-#   deps.sh link PROJET NOM...      PROJET/include/NOM → .deps/NOM/install (lien relatif)
-#   deps.sh unlink PROJET NOM...
-#   deps.sh list                    version, plateformes installées et projets de chaque dépendance
-#   deps.sh options NOM             options de configuration proposées par la dépendance
-#   deps.sh interface NOM           ce que CMake et pkg-config demandent aux projets, face à compile_flags et link_flags
-#   -v                              sortie complète des builds (sinon : NOM/.build/<os>.log)
+#   deps.sh [update] [NAME...]      sources to the tip of their branch (fast-forward), build, install, commit the pins
+#   deps.sh build [NAME...]         build and install the pinned sources (the present ones outside a git repository)
+#   deps.sh init                    make .deps a git repository whose sources are pinned submodules (clones are kept)
+#   deps.sh add NAME URL [BRANCH]   new dependency: submodule, build system detection, NAME/recipe.sh to review
+#   deps.sh link PROJECT NAME...    PROJECT/include/NAME → .deps/NAME/install (relative link)
+#   deps.sh unlink PROJECT NAME...
+#   deps.sh list                    version, installed platforms and projects of each dependency
+#   deps.sh options NAME            configuration options the dependency offers
+#   deps.sh interface NAME          what CMake and pkg-config ask of projects, next to compile_flags and link_flags
+#   -v                              full build output (otherwise in NAME/.build/<os>.log)
 #
-# Résultat : NOM/install/<os>/{bin,include,lib,compile-flags,link-flags}, os = linux et windows (MinGW) depuis Linux,
-# macos depuis un Mac. L'installation n'est remplacée que si son contenu change ;
-# NOM/install/<os>/.installed date alors le changement, et les projets du gabarit se reconstruisent. Chaque dépendance
-# se construit dans NOM/flake.nix s'il existe, sinon dans toolchain/flake.nix (environnement « environment » de la
-# recette, default par défaut) ; DEPS_WITHOUT_NIX=1 utilise les outils du système.
+# Result: NAME/install/<os>/{bin,include,lib,compile-flags,link-flags}, for linux and windows (MinGW) from Linux and for
+# macos from a Mac. An install is replaced only when its content changes; NAME/install/<os>/.installed then dates the
+# change and the template's projects rebuild. Each platform builds in a shell of flake.nix (the recipe's environment
+# for linux and macos, windows for Windows), or of NAME/flake.nix when it exists; DEPS_WITHOUT_NIX=1 uses the system.
 set -Eeuo pipefail
 unset TMPDIR
 
@@ -43,7 +42,7 @@ all_dependencies() {
 }
 
 check_dependency_name() {
-    [ -f "$deps_root/$1/recipe.sh" ] || fail "$1 : pas de recette ($deps_root/$1/recipe.sh). Dépendances : $(all_dependencies | tr '\n' ' ')"
+    [ -f "$deps_root/$1/recipe.sh" ] || fail "$1: no recipe ($deps_root/$1/recipe.sh). Dependencies: $(all_dependencies | tr '\n' ' ')"
 }
 
 normalized_url() {
@@ -79,7 +78,11 @@ submodule_name() {
         awk -v path="$1" '$2 == path { name = $1; sub(/^submodule\./, "", name); sub(/\.path$/, "", name); print name; exit }'
 }
 
-# ─── Recette ─────────────────────────────────────────────────────────────────
+host_platform() {
+    if [ "$(uname -s)" = Darwin ]; then echo macos; else echo linux; fi
+}
+
+# ─── Recipe ──────────────────────────────────────────────────────────────────
 
 detect_build_system() {
     if [ -f "$1/CMakeLists.txt" ]; then
@@ -109,7 +112,7 @@ load_recipe() {
     finish_install() { :; }
     # shellcheck source=/dev/null
     source "$dependency_directory/recipe.sh"
-    [ -n "$repository" ] || fail "$dependency_name : la recette ne donne pas repository."
+    [ -n "$repository" ] || fail "$dependency_name: the recipe gives no repository."
     source_directory=${source_directory:-$(basename "$repository" .git)}
     source_path="$dependency_directory/$source_directory"
     if [ -z "$build_system" ] && [ -d "$source_path" ]; then build_system=$(detect_build_system "$source_path"); fi
@@ -122,7 +125,7 @@ record() {
 # ─── Sources ─────────────────────────────────────────────────────────────────
 
 clone_sources() {
-    heading "$dependency_name : clonage de $repository"
+    heading "$dependency_name: cloning $repository"
     local clone_arguments=()
     if [ -n "$branch" ]; then clone_arguments+=(--branch "$branch"); fi
     if [ "$submodules" = true ]; then clone_arguments+=(--recurse-submodules); fi
@@ -136,20 +139,20 @@ default_branch() {
 }
 
 check_sources_untouched() {
-    git -C "$source_path" rev-parse --is-inside-work-tree > /dev/null 2>&1 || fail "$source_path n'est pas un dépôt git."
+    git -C "$source_path" rev-parse --is-inside-work-tree > /dev/null 2>&1 || fail "$source_path is not a git repository."
     local origin_url
     origin_url=$(git -C "$source_path" remote get-url origin 2> /dev/null || true)
     if [ "$(normalized_url "$origin_url")" != "$(normalized_url "$repository")" ]; then
-        fail "$dependency_name : l'origin de $source_path (${origin_url:-absent}) n'est pas $repository (recipe.sh)."
+        fail "$dependency_name: the origin of $source_path (${origin_url:-none}) is not $repository (recipe.sh)."
     fi
     if [ -n "$(git -C "$source_path" status --porcelain --untracked-files=no)" ]; then
         git -C "$source_path" status --short >&2
-        fail "$dependency_name : modifications locales suivies dans $source_path ; committe-les ou mets-les de côté."
+        fail "$dependency_name: tracked local changes in $source_path; commit or stash them."
     fi
     # shellcheck disable=SC2016
     if [ "$submodules" = true ] && ! git -C "$source_path" submodule foreach --quiet --recursive \
-        'test -z "$(git status --porcelain --untracked-files=no)" || { echo "modifications locales dans le sous-module $name" >&2; exit 1; }'; then
-        fail "$dependency_name : mise à jour annulée pour protéger les sous-modules."
+        'test -z "$(git status --porcelain --untracked-files=no)" || { echo "local changes in the submodule $name" >&2; exit 1; }'; then
+        fail "$dependency_name: update cancelled to protect the submodules."
     fi
 }
 
@@ -160,7 +163,7 @@ update_sources() {
         return
     fi
     if [ ! -e "$source_path" ] && deps_is_repository; then
-        heading "$dependency_name : nouveau sous-module $relative"
+        heading "$dependency_name: new submodule $relative"
         git -C "$deps_root" submodule --quiet add ${branch:+-b "$branch"} -- "$repository" "$relative"
         update_pinned_sources "$mode" "$relative" new
         return
@@ -175,13 +178,13 @@ update_sources() {
     local old_commit new_commit
     old_commit=$(git -C "$source_path" rev-parse HEAD)
     if [ -n "$revision" ]; then
-        heading "$dependency_name : version $revision"
+        heading "$dependency_name: version $revision"
         git -C "$source_path" fetch --quiet --tags origin
         git -C "$source_path" -c advice.detachedHead=false checkout --quiet --detach "$revision"
     else
         local target_branch current_branch
         target_branch=${branch:-$(default_branch | sed 's#^origin/##')}
-        heading "$dependency_name : origin/$target_branch (fast-forward uniquement)"
+        heading "$dependency_name: origin/$target_branch (fast-forward only)"
         git -C "$source_path" fetch --quiet --prune origin "+refs/heads/$target_branch:refs/remotes/origin/$target_branch"
         current_branch=$(git -C "$source_path" branch --show-current)
         if [ -z "$current_branch" ]; then
@@ -191,7 +194,7 @@ update_sources() {
                 git -C "$source_path" switch --quiet --no-track -c "$target_branch"
             fi
         elif [ "$current_branch" != "$target_branch" ]; then
-            fail "$dependency_name : $source_path est sur la branche $current_branch, la recette suit $target_branch."
+            fail "$dependency_name: $source_path is on the branch $current_branch, the recipe follows $target_branch."
         fi
         git -C "$source_path" merge --quiet --ff-only "refs/remotes/origin/$target_branch"
     fi
@@ -214,7 +217,7 @@ update_pinned_sources() {
         old_commit=$(git -C "$source_path" rev-parse HEAD)
     fi
     if [ "$mode" = pin ] || [ -z "$old_commit" ]; then
-        [ -n "$old_commit" ] || heading "$dependency_name : sous-module $relative (version épinglée)"
+        [ -n "$old_commit" ] || heading "$dependency_name: submodule $relative (pinned version)"
         git -C "$deps_root" -c advice.detachedHead=false submodule --quiet update --init --recursive -- "$relative"
         check_sources_untouched
     fi
@@ -222,16 +225,16 @@ update_pinned_sources() {
         local start_commit
         start_commit=$(git -C "$source_path" rev-parse HEAD)
         if [ -n "$revision" ]; then
-            heading "$dependency_name : version $revision"
+            heading "$dependency_name: version $revision"
             git -C "$source_path" fetch --quiet --tags origin
             target=$(git -C "$source_path" rev-parse "$revision^{commit}")
         else
             tracked_branch=${branch:-$(default_branch | sed 's#^origin/##')}
-            heading "$dependency_name : origin/$tracked_branch (fast-forward uniquement)"
+            heading "$dependency_name: origin/$tracked_branch (fast-forward only)"
             git -C "$source_path" fetch --quiet --prune origin "+refs/heads/$tracked_branch:refs/remotes/origin/$tracked_branch"
             target=$(git -C "$source_path" rev-parse "refs/remotes/origin/$tracked_branch")
             if [ "$target" != "$start_commit" ] && ! git -C "$source_path" merge-base --is-ancestor "$start_commit" "$target"; then
-                fail "$dependency_name : origin/$tracked_branch ne prolonge pas l'épingle ${start_commit:0:12} (historique réécrit, ou épingle posée ailleurs) ; choisis la version avec revision= dans la recette."
+                fail "$dependency_name: origin/$tracked_branch does not extend the pin ${start_commit:0:12} (rewritten history, or a pin set elsewhere); choose the version with revision= in the recipe."
             fi
             name=$(submodule_name "$relative")
             if [ -n "$branch" ] && [ -n "$name" ] && [ "$(git -C "$deps_root" config -f .gitmodules --get "submodule.$name.branch" || true)" != "$branch" ]; then
@@ -254,25 +257,57 @@ update_pinned_sources() {
     fi
 }
 
-# ─── Construction ────────────────────────────────────────────────────────────
+# ─── Environments ────────────────────────────────────────────────────────────
 
-buildable_reason() {
+uses_nix() {
+    [ "${DEPS_WITHOUT_NIX:-0}" != 1 ] && command -v nix > /dev/null
+}
+
+platform_shell() {
+    if [ "$1" = windows ]; then echo windows; else echo "$environment"; fi
+}
+
+shell_reference() {
+    if [ -f "$deps_root/$1/flake.nix" ]; then echo "$deps_root/$1#$2"; else echo "$deps_root#$2"; fi
+}
+
+environment_label() {
+    if uses_nix; then shell_reference "$dependency_name" "$(platform_shell "$1")"; else echo "system tools"; fi
+}
+
+host_reason() {
     case "$1" in
-        linux) [ "$(uname -s)" = Linux ] || { echo "se construit sous Linux"; return; } ;;
-        macos) [ "$(uname -s)" = Darwin ] || { echo "se construit sur un Mac"; return; } ;;
-        windows)
-            command -v "$windows_prefix-gcc" > /dev/null || {
-                echo "pas de MinGW dans l'environnement ($(environment_flake_label))"
-                return
-            }
-            ;;
-        *) echo "plateforme inconnue" ;;
+        linux | windows) [ "$(uname -s)" = Linux ] || echo "built on Linux" ;;
+        macos) [ "$(uname -s)" = Darwin ] || echo "built on a Mac" ;;
+        *) echo "unknown platform" ;;
     esac
 }
 
-environment_flake_label() {
-    if [ -f "$dependency_directory/flake.nix" ]; then echo "$dependency_name/flake.nix"; else echo "toolchain#$environment"; fi
+check_build_location() {
+    case "$deps_root" in
+        *[[:space:]]*)
+            fail "\"$deps_root\" contains a space: make (autotools, the projects' Makefile) splits it in two, as do the Nix compiler wrappers. Rename the folder or move .deps (for example to ~/Projets/CPP)."
+            ;;
+    esac
+    uses_nix || return 0
+    deps_is_repository ||
+        fail "Nix reads flake.nix through git, otherwise it copies the whole of .deps (sources and builds) into the store: run deps.sh init, or set DEPS_WITHOUT_NIX=1 to use the system tools."
+    git -C "$deps_root" ls-files --error-unmatch -- flake.nix > /dev/null 2>&1 ||
+        fail "flake.nix is not tracked by git, so Nix cannot see it: git add flake.nix"
 }
+
+run_inside() {
+    local name=$1 shell=$2
+    shift 2
+    local variables=(env DEPS_RESULTS="$DEPS_RESULTS" DEPS_VERBOSE="$verbose" JOBS="$jobs")
+    if uses_nix; then
+        nix develop "$(shell_reference "$name" "$shell")" --command "${variables[@]}" "$deps_script" "$@"
+    else
+        "${variables[@]}" "$deps_script" "$@"
+    fi
+}
+
+# ─── Build ───────────────────────────────────────────────────────────────────
 
 build_with_cmake() {
     local platform=$1 build_path=$2 install_path=$3 staging_path=$4
@@ -312,7 +347,13 @@ build_with_autotools() {
     mkdir -p "$build_path"
     (
         cd "$build_path"
-        if [ "$platform" != windows ]; then
+        if [ "$platform" = windows ]; then
+            local tool
+            for tool in CC:gcc CXX:g++ AR:ar RANLIB:ranlib NM:nm STRIP:strip LD:ld OBJCOPY:objcopy OBJDUMP:objdump \
+                DLLTOOL:dlltool WINDRES:windres; do
+                if command -v "$windows_prefix-${tool#*:}" > /dev/null; then export "${tool%%:*}=$windows_prefix-${tool#*:}"; fi
+            done
+        else
             export CFLAGS="-O2 -fPIC ${CFLAGS:-}" CXXFLAGS="-O2 -fPIC ${CXXFLAGS:-}"
         fi
         if [ "$platform" = macos ]; then export MACOSX_DEPLOYMENT_TARGET="${MACOS_MINIMUM:-14.0}"; fi
@@ -334,7 +375,7 @@ tree_manifest() {
 install_from_staging() {
     local install_path=$1 staging_path=$2
     local staged="$staging_path$install_path"
-    [ -d "$staged" ] || fail "rien n'a été installé dans $staged"
+    [ -d "$staged" ] || fail "nothing was installed in $staged"
     if [ -d "$staged/lib64" ]; then
         mkdir -p "$staged/lib"
         cp -a "$staged/lib64/." "$staged/lib/"
@@ -370,12 +411,15 @@ build_platform() {
     rm -rf "$staging_path"
     case "$build_system" in
         cmake) build_with_cmake "$platform" "$build_path" "$install_path" "$staging_path" ;;
-        autotools) build_with_autotools "$platform" "$build_path" "$install_path" "$staging_path" ;;
+        autotools)
+            (cd "$source_path" && prepare_sources)
+            build_with_autotools "$platform" "$build_path" "$install_path" "$staging_path"
+            ;;
         custom)
-            declare -F build_custom > /dev/null || fail "$dependency_name : build_system=custom demande une fonction build_custom dans recipe.sh."
+            declare -F build_custom > /dev/null || fail "$dependency_name: build_system=custom needs a build_custom function in recipe.sh."
             build_custom "$platform" "$build_path" "$install_path" "$staging_path"
             ;;
-        *) fail "$dependency_name : build_system inconnu « $build_system »." ;;
+        *) fail "$dependency_name: unknown build_system \"$build_system\"." ;;
     esac
     if [ -d "$staging_path$install_path" ]; then
         (cd "$staging_path$install_path" && finish_install "$platform")
@@ -385,81 +429,89 @@ build_platform() {
     install_from_staging "$install_path" "$staging_path" | tail -n 1 > "$dependency_directory/.build/$platform.result"
 }
 
-run_dependency_inside() {
-    local mode=$1
+failure_excerpt() {
+    local first
+    first=$(grep -n -m1 -E '^FAILED: |: (fatal )?error: |^CMake Error|configure: error:|\*\*\* |undefined reference' "$1" | cut -d: -f1)
+    if [ -n "$first" ]; then
+        sed -n "$((first > 3 ? first - 3 : 1)),$((first + 22))p" "$1"
+    else
+        tail -n 25 "$1"
+    fi
+}
+
+build_inside() {
+    local platform=$1
     load_recipe "$2"
     mkdir -p "$dependency_directory/.build"
-    local sources_mode=""
-    if [ "$mode" = update ]; then
-        sources_mode=update
-    elif is_submodule "$dependency_name/$source_directory"; then
-        sources_mode=pin
-    fi
-    if [ -n "$sources_mode" ]; then
-        local status=0
-        (update_sources "$sources_mode") || status=$?
-        if [ "$status" != 0 ]; then
-            record sources failed
-            return 1
-        fi
-    fi
-    if [ ! -d "$source_path" ]; then
-        record sources failed "absentes : deps.sh update $dependency_name"
-        return 1
+    if [ "$platform" = windows ] && ! command -v "$windows_prefix-gcc" > /dev/null; then
+        record windows skipped "no MinGW in $(environment_label windows)"
+        return 0
     fi
     build_system=${build_system:-$(detect_build_system "$source_path")}
-    if [ "$build_system" = autotools ]; then
-        heading "$dependency_name : préparation des sources (autotools)"
-        (cd "$source_path" && prepare_sources)
+    local log="$dependency_directory/.build/$platform.log" status
+    heading "$dependency_name: $platform ($build_system)$([ "$verbose" = 1 ] || echo " → $log")"
+    rm -f "$dependency_directory/.build/$platform.result"
+    set +e
+    if [ "$verbose" = 1 ]; then
+        (set -Eeuo pipefail; build_platform "$platform") 2>&1 | tee "$log"
+        status=${PIPESTATUS[0]}
+    else
+        (set -Eeuo pipefail; build_platform "$platform") > "$log" 2>&1
+        status=$?
     fi
-
-    local platform reason status log failures=0
-    for platform in "${platforms[@]}"; do
-        reason=$(buildable_reason "$platform")
-        if [ -n "$reason" ]; then
-            record "$platform" skipped "$reason"
-            continue
-        fi
-        log="$dependency_directory/.build/$platform.log"
-        heading "$dependency_name : $platform ($build_system)$([ "$verbose" = 1 ] || echo " → $log")"
-        rm -f "$dependency_directory/.build/$platform.result"
-        set +e
-        if [ "$verbose" = 1 ]; then
-            (set -Eeuo pipefail; build_platform "$platform") 2>&1 | tee "$log"
-            status=${PIPESTATUS[0]}
-        else
-            (set -Eeuo pipefail; build_platform "$platform") > "$log" 2>&1
-            status=$?
-        fi
-        set -e
-        if [ "$status" = 0 ]; then
-            record "$platform" "$(cat "$dependency_directory/.build/$platform.result")"
-            local shared_libraries
-            shared_libraries=$(find "$dependency_directory/install/$platform/lib" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' -o -name '*.dll.a' \) -exec basename {} \; | sort | tr '\n' ' ')
-            if [ -n "$shared_libraries" ]; then record "$platform" shared "${shared_libraries% }"; fi
-        else
-            failures=$((failures + 1))
-            [ "$verbose" = 1 ] || tail -n 25 "$log" | sed 's/^/    /' >&2
-            record "$platform" failed "$log"
-        fi
-    done
-    [ "$failures" = 0 ]
+    set -e
+    if [ "$status" != 0 ]; then
+        [ "$verbose" = 1 ] || failure_excerpt "$log" | sed 's/^/    /' >&2
+        record "$platform" failed "$log"
+        return 1
+    fi
+    record "$platform" "$(cat "$dependency_directory/.build/$platform.result")"
+    local shared_libraries
+    shared_libraries=$(find "$dependency_directory/install/$platform/lib" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' -o -name '*.dll.a' \) -exec basename {} \; | sort | tr '\n' ' ')
+    if [ -n "$shared_libraries" ]; then record "$platform" shared "${shared_libraries% }"; fi
 }
 
 run_dependency() {
-    local mode=$1 name=$2 flake_reference shell_name
-    shell_name=$( (load_recipe "$name" && echo "$environment") )
-    flake_reference="$deps_root/toolchain#$shell_name"
-    if [ -f "$deps_root/$name/flake.nix" ]; then flake_reference="$deps_root/$name"; fi
-    local variables=(env DEPS_RESULTS="$DEPS_RESULTS" DEPS_VERBOSE="$verbose" JOBS="$jobs")
-    if [ "${DEPS_WITHOUT_NIX:-0}" = 1 ] || ! command -v nix > /dev/null; then
-        "${variables[@]}" "$deps_script" __inside "$mode" "$name"
-    else
-        nix develop "$flake_reference" --command "${variables[@]}" "$deps_script" __inside "$mode" "$name"
-    fi
+    local mode=$1 name=$2
+    (
+        load_recipe "$name"
+        local sources_mode="" status=0 platform reason shell
+        if [ "$mode" = update ]; then
+            sources_mode=update
+        elif is_submodule "$name/$source_directory"; then
+            sources_mode=pin
+        fi
+        if [ -n "$sources_mode" ]; then
+            (update_sources "$sources_mode") || status=$?
+            if [ "$status" != 0 ]; then
+                record sources failed
+                exit 1
+            fi
+        fi
+        if [ ! -d "$source_path" ]; then
+            if deps_is_repository; then
+                record sources failed "missing, no submodule: deps.sh init"
+            else
+                record sources failed "missing: deps.sh update $name"
+            fi
+            exit 1
+        fi
+        for platform in "${platforms[@]}"; do
+            reason=$(host_reason "$platform")
+            if [ -n "$reason" ]; then
+                record "$platform" skipped "$reason"
+                continue
+            fi
+            shell=$(platform_shell "$platform")
+            run_inside "$name" "$shell" __build "$platform" "$name" || true
+            if ! awk -F'|' -v name="$name" -v platform="$platform" '$1 == name && $2 == platform { found = 1 } END { exit !found }' "$DEPS_RESULTS"; then
+                record "$platform" failed "the shell $(shell_reference "$name" "$shell") did not start (see above)"
+            fi
+        done
+    )
 }
 
-# ─── Projets ─────────────────────────────────────────────────────────────────
+# ─── Projects ────────────────────────────────────────────────────────────────
 
 projects_using() {
     local install_path link
@@ -476,28 +528,28 @@ installed_platforms() {
     for platform_path in "$deps_root/$1"/install/*/; do
         if [ -f "$platform_path/.installed" ]; then names+=("$(basename "$platform_path")"); fi
     done
-    echo "${names[*]:-aucune}"
+    echo "${names[*]:-none}"
 }
 
 summarize() {
     local name kind status detail line changed_dependencies=() failed=0
     echo
-    echo "Résumé"
+    echo "Summary"
     for name in "$@"; do
         line=$(printf '  %-10s' "$name")
         while IFS='|' read -r _ kind status detail; do
             case "$status" in
                 updated) line+=" sources $detail ;" ;;
-                cloned) line+=" sources clonées ($detail) ;" ;;
-                unchanged) [ "$kind" = sources ] && line+=" sources à jour ;" || line+=" $kind ✅ inchangé ;" ;;
-                changed) line+=" $kind ✅ nouveau ;" && changed_dependencies+=("$name") ;;
+                cloned) line+=" sources cloned ($detail) ;" ;;
+                unchanged) [ "$kind" = sources ] && line+=" sources up to date ;" || line+=" $kind ✅ unchanged ;" ;;
+                changed) line+=" $kind ✅ new ;" && changed_dependencies+=("$name") ;;
                 skipped) line+=" $kind ⏭️  $detail ;" ;;
-                shared) line+=" ⚠️  partagées : $detail (statique ? deps.sh options $name) ;" ;;
+                shared) line+=" ⚠️  shared: $detail (static? deps.sh options $name) ;" ;;
                 failed) line+=" $kind ❌${detail:+ $detail} ;" && failed=1 ;;
             esac
         done < <(awk -F'|' -v name="$name" '$1 == name' "$DEPS_RESULTS")
         if [ "$line" = "$(printf '  %-10s' "$name")" ]; then
-            line+=" ❌ arrêt avant la construction (voir plus haut)"
+            line+=" ❌ stopped before building (see above)"
             failed=1
         fi
         echo "${line% ;}"
@@ -508,29 +560,9 @@ summarize() {
     done
     if [ ${#projects_to_rebuild[@]} -gt 0 ]; then
         echo
-        echo "Se reconstruiront au prochain make : ${projects_to_rebuild[*]}"
+        echo "Rebuilt by their next make: ${projects_to_rebuild[*]}"
     fi
     return "$failed"
-}
-
-command_build() {
-    local mode=$1
-    shift
-    local names=("$@") name
-    if [ ${#names[@]} -eq 0 ]; then mapfile -t names < <(all_dependencies); fi
-    [ ${#names[@]} -gt 0 ] || fail "aucune dépendance : ajoute-en une avec « deps.sh add NOM URL »."
-    for name in "${names[@]}"; do check_dependency_name "$name"; done
-    DEPS_RESULTS=$(mktemp)
-    export DEPS_RESULTS
-    trap 'rm -f "$DEPS_RESULTS"' EXIT
-    for name in "${names[@]}"; do
-        echo
-        run_dependency "$mode" "$name" || true
-    done
-    local status=0
-    summarize "${names[@]}" || status=$?
-    if [ "$mode" = update ] && deps_is_repository; then commit_pins "${names[@]}" || status=1; fi
-    return "$status"
 }
 
 dependency_built() {
@@ -555,7 +587,7 @@ commit_pins() {
         new_commit=$(git -C "$deps_root/$relative" rev-parse --short=7 HEAD)
         paths+=("$relative")
         if git -C "$deps_root" ls-files --error-unmatch -- "$name/recipe.sh" > /dev/null 2>&1; then paths+=("$name/recipe.sh"); fi
-        changes+=("$name ${old_commit:-nouveau} → $new_commit")
+        changes+=("$name ${old_commit:-new} → $new_commit")
     done
     local result=0
     if [ ${#paths[@]} -gt 0 ]; then
@@ -565,25 +597,46 @@ commit_pins() {
         summary=${summary%, }
         if git -C "$deps_root" commit --quiet -m "deps: $summary" -- "${paths[@]}"; then
             echo
-            echo "Épingles commitées : $summary (git push pour les partager)"
+            echo "Pins committed: $summary (git push to share them)"
         else
-            echo "❌ commit des épingles impossible ; elles restent à commiter : ${paths[*]}" >&2
+            echo "❌ could not commit the pins; still to commit: ${paths[*]}" >&2
             result=1
         fi
     fi
     if [ ${#kept[@]} -gt 0 ]; then
         echo
-        echo "Épingles gardées, la nouvelle version ne se construit pas : ${kept[*]}"
-        echo "  les sources y restent pour corriger la recette ; « deps.sh build ${kept[*]} » revient aux épingles"
+        echo "Pins kept, the new version does not build: ${kept[*]}"
+        echo "  its sources stay there to fix the recipe; \"deps.sh build ${kept[*]}\" goes back to the pins"
     fi
     return "$result"
 }
 
+command_build() {
+    local mode=$1
+    shift
+    local names=("$@") name
+    if [ ${#names[@]} -eq 0 ]; then mapfile -t names < <(all_dependencies); fi
+    [ ${#names[@]} -gt 0 ] || fail "no dependency: add one with \"deps.sh add NAME URL\"."
+    for name in "${names[@]}"; do check_dependency_name "$name"; done
+    check_build_location
+    DEPS_RESULTS=$(mktemp)
+    export DEPS_RESULTS
+    trap 'rm -f "$DEPS_RESULTS"' EXIT
+    for name in "${names[@]}"; do
+        echo
+        run_dependency "$mode" "$name" || true
+    done
+    local status=0
+    summarize "${names[@]}" || status=$?
+    if [ "$mode" = update ] && deps_is_repository; then commit_pins "${names[@]}" || status=1; fi
+    return "$status"
+}
+
 command_add() {
-    [ $# -ge 2 ] && [ $# -le 3 ] || fail "Usage : deps.sh add NOM URL [BRANCHE]"
+    [ $# -ge 2 ] && [ $# -le 3 ] || fail "Usage: deps.sh add NAME URL [BRANCH]"
     local name=$1 url=$2 chosen_branch=${3:-}
-    [[ $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "« $name » : lettres, chiffres, _ . - seulement."
-    [ ! -e "$deps_root/$name" ] || fail "$deps_root/$name existe déjà."
+    [[ $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "\"$name\": letters, digits, _ . - only."
+    [ ! -e "$deps_root/$name" ] || fail "$deps_root/$name already exists."
     local source_name
     added_dependency_path="$deps_root/$name"
     source_name=$(basename "$url" .git)
@@ -620,9 +673,9 @@ command_add() {
     if [ -n "$added_submodule" ]; then git -C "$deps_root" add -- "$name/recipe.sh"; fi
     trap - EXIT
     echo
-    echo "✅ $name : sources dans $added_dependency_path/$source_name, build détecté : $detected"
-    echo "   Relis $name/recipe.sh, puis : deps.sh build $name ; deps.sh options $name ; deps.sh interface $name"
-    if [ -n "$added_submodule" ]; then echo "   Sous-module et recette sont indexés : git commit quand le build passe."; fi
+    echo "✅ $name: sources in $added_dependency_path/$source_name, build system detected: $detected"
+    echo "   Review $name/recipe.sh, then: deps.sh build $name ; deps.sh options $name ; deps.sh interface $name"
+    if [ -n "$added_submodule" ]; then echo "   The submodule and the recipe are staged: git commit once the build passes."; fi
 }
 
 undo_add() {
@@ -645,7 +698,7 @@ undo_add() {
 command_init() {
     if ! deps_is_repository; then
         git -C "$deps_root" init --quiet -b main
-        echo "🆕 dépôt git créé dans $deps_root"
+        echo "🆕 git repository created in $deps_root"
     fi
     local name relative origin_url
     for name in $(all_dependencies); do
@@ -656,16 +709,16 @@ command_init() {
             if [ -e "$source_path" ]; then
                 origin_url=$(git -C "$source_path" remote get-url origin 2> /dev/null || true)
                 [ "$(normalized_url "$origin_url")" = "$(normalized_url "$repository")" ] ||
-                    fail "$name : l'origin de $source_path (${origin_url:-absent}) n'est pas $repository (recipe.sh)."
-                echo "📌 $relative : sous-module à $(git -C "$source_path" rev-parse --short=12 HEAD) (le clone existant est gardé)"
+                    fail "$name: the origin of $source_path (${origin_url:-none}) is not $repository (recipe.sh)."
+                echo "📌 $relative: submodule at $(git -C "$source_path" rev-parse --short=12 HEAD) (the existing clone is kept)"
             else
-                echo "📥 $relative : sous-module cloné depuis $repository"
+                echo "📥 $relative: submodule cloned from $repository"
             fi
             git -C "$deps_root" submodule --quiet add ${branch:+-b "$branch"} -- "$repository" "$relative"
         )
     done
     git -C "$deps_root" submodule --quiet absorbgitdirs
-    local tracked=(deps.sh README.md .gitignore .envrc .github toolchain) file
+    local tracked=(deps.sh README.md .gitignore .envrc .github flake.nix flake.lock) file
     for file in "$deps_root"/*/recipe.sh "$deps_root"/*/flake.nix "$deps_root"/*/flake.lock "$deps_root"/*/.envrc; do
         if [ -f "$file" ]; then tracked+=("${file#"$deps_root"/}"); fi
     done
@@ -673,29 +726,33 @@ command_init() {
         if [ -e "$deps_root/$file" ]; then git -C "$deps_root" add -- "$file"; fi
     done
     if git -C "$deps_root" diff --cached --quiet; then
-        echo "Rien de nouveau à commiter."
+        echo "Nothing new to commit."
     else
         git -C "$deps_root" commit --quiet -m "chore: track the dependencies as submodules"
-        echo "✅ commit créé ; pour GitHub : gh repo create <compte>/.deps --private --source $deps_root --push"
+        if git -C "$deps_root" remote get-url origin > /dev/null 2>&1; then
+            echo "✅ commit created; git push to publish it"
+        else
+            echo "✅ commit created; for GitHub: gh repo create <owner>/.deps --private --source $deps_root --push"
+        fi
     fi
 }
 
 command_link() {
-    [ $# -ge 2 ] || fail "Usage : deps.sh link PROJET NOM..."
+    [ $# -ge 2 ] || fail "Usage: deps.sh link PROJECT NAME..."
     local project=$1 name target link_path relative
     shift
-    [ -d "$project/include" ] || fail "$project/include n'existe pas."
+    [ -d "$project/include" ] || fail "$project/include does not exist."
     project=$(cd "$project" && pwd)
     for name in "$@"; do
         check_dependency_name "$name"
         target="$deps_root/$name/install"
-        [ "$(installed_platforms "$name")" != aucune ] || fail "$name n'est construite pour aucune plateforme : deps.sh update $name"
+        [ "$(installed_platforms "$name")" != none ] || fail "$name is built for no platform: deps.sh update $name"
         link_path="$project/include/$name"
         if [ -L "$link_path" ] && [ "$(readlink -f "$link_path")" = "$(readlink -f "$target")" ]; then
-            echo "✓ $name déjà relié"
+            echo "✓ $name already linked"
             continue
         fi
-        [ ! -e "$link_path" ] && [ ! -L "$link_path" ] || fail "$link_path existe déjà."
+        [ ! -e "$link_path" ] && [ ! -L "$link_path" ] || fail "$link_path already exists."
         relative=$(relative_path "$target" "$project/include")
         ln -s "$relative" "$link_path"
         echo "🔗 include/$name → $relative ($(installed_platforms "$name"))"
@@ -703,21 +760,21 @@ command_link() {
 }
 
 command_unlink() {
-    [ $# -ge 2 ] || fail "Usage : deps.sh unlink PROJET NOM..."
+    [ $# -ge 2 ] || fail "Usage: deps.sh unlink PROJECT NAME..."
     local project=$1 name link_path
     shift
     for name in "$@"; do
         link_path="$project/include/$name"
-        [ -L "$link_path" ] || fail "$link_path n'est pas un lien."
+        [ -L "$link_path" ] || fail "$link_path is not a link."
         case "$(readlink -f "$link_path")" in
-            "$deps_root"/*) rm "$link_path" && echo "✂️  include/$name supprimé" ;;
-            *) fail "$link_path ne pointe pas dans $deps_root." ;;
+            "$deps_root"/*) rm "$link_path" && echo "✂️  include/$name removed" ;;
+            *) fail "$link_path does not point into $deps_root." ;;
         esac
     done
 }
 
 command_list() {
-    local name source_path_for_list description
+    local name projects description
     for name in $(all_dependencies); do
         (
             load_recipe "$name"
@@ -725,29 +782,39 @@ command_list() {
                 description="$(git -C "$source_path" branch --show-current 2> /dev/null || true)"
                 description="${description:-${branch:-HEAD}}@$(git -C "$source_path" log -1 --format='%h %cs')"
                 if is_submodule "$name/$source_directory" && ! git -C "$deps_root" diff --quiet --ignore-submodules=dirty -- "$name/$source_directory"; then
-                    description+=" ≠épingle"
+                    description+=" ≠pin"
                 fi
             else
-                description="sources absentes"
+                description="no sources"
             fi
-            source_path_for_list=$(projects_using "$name" | tr '\n' ' ')
-            printf '%-10s %-28s installé : %-20s projets : %s\n' "$name" "$description" "$(installed_platforms "$name")" "${source_path_for_list:-aucun}"
+            if deps_is_repository && ! is_submodule "$name/$source_directory"; then description+=" (no submodule: deps.sh init)"; fi
+            projects=$(projects_using "$name" | tr '\n' ' ')
+            printf '%-10s %-28s installed: %-20s projects: %s\n' "$name" "$description" "$(installed_platforms "$name")" "${projects:-none}"
         )
     done
 }
 
-command_options_inside() {
+options_inside() {
     load_recipe "$1"
-    local host_platform
-    host_platform=$([ "$(uname -s)" = Darwin ] && echo macos || echo linux)
+    local host
+    host=$(host_platform)
     case "$build_system" in
         cmake)
-            [ -f "$dependency_directory/.build/$host_platform/CMakeCache.txt" ] || fail "construis d'abord $1 : deps.sh build $1"
-            cmake -N -LH "$dependency_directory/.build/$host_platform" | grep -v '^-- '
+            [ -f "$dependency_directory/.build/$host/CMakeCache.txt" ] || fail "build $1 first: deps.sh build $1"
+            cmake -N -LH "$dependency_directory/.build/$host" | grep -v '^-- '
             ;;
         autotools) (cd "$source_path" && prepare_sources > /dev/null && ./configure --help) ;;
-        *) fail "$1 : build_system=$build_system, pas d'options connues." ;;
+        *) fail "$1: build_system=$build_system, no known options." ;;
     esac
+}
+
+command_options() {
+    [ $# -eq 1 ] || fail "Usage: deps.sh options NAME"
+    check_dependency_name "$1"
+    check_build_location
+    local shell
+    shell=$( (load_recipe "$1" && echo "$environment") )
+    DEPS_RESULTS=/dev/null run_inside "$1" "$shell" __options "$1"
 }
 
 cmake_interface() {
@@ -825,25 +892,25 @@ pkgconfig_interface() {
 }
 
 command_interface() {
-    [ $# -eq 1 ] || fail "Usage : deps.sh interface NOM"
+    [ $# -eq 1 ] || fail "Usage: deps.sh interface NAME"
     check_dependency_name "$1"
     local platform install_path file exported=()
     for platform in linux windows macos; do
         install_path="$deps_root/$1/install/$platform"
         [ -d "$install_path" ] || continue
-        heading "$1 : $platform"
-        echo "  recette"
+        heading "$1: $platform"
+        echo "  recipe"
         for file in compile-flags link-flags; do
             printf '    %-20s %s\n' "$file" "$(cat "$install_path/$file" 2> /dev/null || echo -)"
         done
         mapfile -t exported < <(find "$install_path" -path '*/cmake/*' -name '*Targets.cmake' 2> /dev/null | sort)
         if [ ${#exported[@]} -gt 0 ]; then
-            echo "  exporté par CMake (les cibles de la bibliothèque elle-même sont retirées)"
+            echo "  exported by CMake (the library's own targets left out)"
             cmake_interface "${exported[@]}"
         fi
         mapfile -t exported < <(find "$install_path" -name '*.pc' 2> /dev/null | sort)
         if [ ${#exported[@]} -gt 0 ]; then
-            echo "  exporté par pkg-config (les bibliothèques de lib/ sont retirées)"
+            echo "  exported by pkg-config (the libraries of lib/ left out)"
             pkgconfig_interface "$install_path/lib" "${exported[@]}"
         fi
     done
@@ -864,15 +931,10 @@ main() {
         link) command_link "$@" ;;
         unlink) command_unlink "$@" ;;
         list) command_list ;;
+        options) command_options "$@" ;;
         interface) command_interface "$@" ;;
-        options)
-            [ $# -eq 1 ] || fail "Usage : deps.sh options NOM"
-            check_dependency_name "$1"
-            DEPS_RESULTS=/dev/null run_dependency options "$1"
-            ;;
-        __inside)
-            if [ "$1" = options ]; then command_options_inside "$2"; else run_dependency_inside "$1" "$2"; fi
-            ;;
+        __build) build_inside "$@" ;;
+        __options) options_inside "$@" ;;
         -h | --help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$deps_script" ;;
         *) check_dependency_name "$command_name" && command_build update "$command_name" "$@" ;;
     esac

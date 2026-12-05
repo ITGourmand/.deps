@@ -10,6 +10,12 @@ cmake_options=(
     -DABSL_ENABLE_INSTALL=ON
     -DABSL_PROPAGATE_CXX_STD=ON
 )
+finish_install() {
+    [ "$1" = windows ] || return 0
+    local threads="${WINDOWS_PTHREADS:-}/lib/libwinpthread.a"
+    [ -f "$threads" ] || threads=$("$windows_prefix-gcc" -print-file-name=libwinpthread.a)
+    cp "$threads" lib/
+}
 compile_flags_windows=(-DNOMINMAX)
 link_flags_linux=(-pthread -lrt)
 link_flags_windows=(-ladvapi32 -lbcrypt -ldbghelp)
