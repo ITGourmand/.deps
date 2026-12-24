@@ -14,3 +14,9 @@
 [submodule "GLFW/glfw"]
 	path = GLFW/glfw
 	url = https://github.com/glfw/glfw
+[submodule "DR_LIBS/dr_libs"]
+	path = DR_LIBS/dr_libs
+	url = https://github.com/mackron/dr_libs.git
+[submodule "STB/stb"]
+	path = STB/stb
+	url = https://github.com/nothings/stb.git
